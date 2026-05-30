@@ -20,6 +20,7 @@ controlled from one place.
 from __future__ import annotations
 
 import io
+import os
 import urllib.request
 from typing import Any, Dict, Tuple
 
@@ -34,6 +35,7 @@ from sklearn.preprocessing import StandardScaler
 # CONFIG — single source of truth for reproducibility
 # --------------------------------------------------------------------------- #
 DATA_URL: str = "http://lib.stat.cmu.edu/datasets/boston"
+LOCAL_CSV: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "boston.csv")
 FEATURE_NAMES = [
     "CRIM", "ZN", "INDUS", "CHAS", "NOX", "RM", "AGE",
     "DIS", "RAD", "TAX", "PTRATIO", "B", "LSTAT",
@@ -57,9 +59,8 @@ def _assemble_from_raw(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _load_from_cmu(timeout: int = 30, retries: int = 3) -> pd.DataFrame:
-    """Primary loader: original CMU StatLib source (the method the assignment
-    specifies). Uses an explicit timeout + retry so a transient network blip on
-    the CI runner does not fail the build."""
+    """Original CMU StatLib source (the method the assignment specifies). Uses an
+    explicit timeout + retry so a transient network blip does not fail it."""
     last_error: Exception | None = None
     for _ in range(retries):
         try:
@@ -78,8 +79,7 @@ def _load_from_cmu(timeout: int = 30, retries: int = 3) -> pd.DataFrame:
 
 
 def _load_from_openml() -> pd.DataFrame:
-    """Fallback loader: the same canonical Boston dataset from OpenML. Only used
-    if the CMU source is unreachable, so the graded CI run stays green."""
+    """Same canonical Boston dataset from OpenML, used if CMU is unreachable."""
     from sklearn.datasets import fetch_openml
 
     bunch = fetch_openml(name="boston", version=1, as_frame=True)
@@ -91,24 +91,49 @@ def _load_from_openml() -> pd.DataFrame:
     return df
 
 
+def _is_valid(df: pd.DataFrame) -> bool:
+    """A loaded dataframe must have the expected columns to be trusted."""
+    return list(df.columns) == FEATURE_NAMES + [TARGET] and len(df) > 0
+
+
 def load_data() -> pd.DataFrame:
     """
     Load the Boston Housing dataset as a DataFrame (13 features + 'MEDV' target).
 
-    The dataset was removed from scikit-learn for ethical reasons, so it is built
-    from the original CMU source recommended by the scikit-learn docs. An OpenML
-    fallback guarantees the pipeline still runs if that server is down.
+    Strategy (download-and-cache, for full reproducibility):
+      1. If a committed local copy (boston.csv) exists, use it. This makes the
+         pipeline fast, offline-capable, and reliable in CI where the external
+         data servers may be temporarily unreachable.
+      2. Otherwise download from the original CMU source recommended by the
+         scikit-learn docs (with an OpenML fallback), then cache it to boston.csv
+         so subsequent runs are reproducible.
     """
+    # 1. Prefer the committed local copy.
+    if os.path.exists(LOCAL_CSV):
+        try:
+            df = pd.read_csv(LOCAL_CSV)
+            if _is_valid(df):
+                return df
+        except Exception:  # noqa: BLE001 - fall through to a fresh download
+            pass
+
+    # 2. Download from source, then cache.
     try:
-        return _load_from_cmu()
+        df = _load_from_cmu()
     except Exception as cmu_error:  # noqa: BLE001
         try:
-            return _load_from_openml()
+            df = _load_from_openml()
         except Exception as openml_error:  # noqa: BLE001
             raise RuntimeError(
                 f"Could not load the dataset. CMU error: {cmu_error}; "
                 f"OpenML fallback error: {openml_error}"
             ) from openml_error
+
+    try:
+        df.to_csv(LOCAL_CSV, index=False)  # cache for reproducibility
+    except Exception:  # noqa: BLE001 - caching is best-effort
+        pass
+    return df
 
 
 # --------------------------------------------------------------------------- #
